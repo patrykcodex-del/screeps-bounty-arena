@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -61,6 +62,56 @@ describe("private test-server workflow", () => {
     expect(output).toContain("failures: 0");
     expect(output).not.toContain("status-user");
     expect(output).not.toContain("status-pass");
+  });
+
+  it("reads a reachable local private-server status endpoint without leaking credentials", async () => {
+    const requests: Array<{ url: string | undefined; authorization: string | undefined }> = [];
+    const server = createServer((request, response) => {
+      requests.push({ url: request.url, authorization: request.headers.authorization });
+      response.setHeader("content-type", "application/json");
+
+      if (request.url === "/api/version") {
+        response.end(JSON.stringify({ version: "local-test-1.2.3" }));
+        return;
+      }
+
+      if (request.url === "/api/user/info") {
+        response.end(JSON.stringify({ user: { username: "agent-room-owner" } }));
+        return;
+      }
+
+      response.statusCode = 404;
+      response.end(JSON.stringify({ error: "not found" }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected an ephemeral TCP port");
+      }
+
+      const output = await execFileText("node", ["scripts/test-server-status.mjs", "--timeout-ms", "1000"], {
+        ...process.env,
+        SCREEPS_SERVER_URL: `http://status-user:status-pass@127.0.0.1:${address.port}`,
+        SCREEPS_BRANCH: "agent-sandbox",
+        SCREEPS_TOKEN: "super-secret-token",
+      });
+
+      expect(output).toContain("live probe: reachable");
+      expect(output).toContain("server version: local-test-1.2.3");
+      expect(output).toContain("user: agent-room-owner");
+      expect(output).toContain("token configured: yes (redacted)");
+      expect(output).not.toContain("status-user");
+      expect(output).not.toContain("status-pass");
+      expect(output).not.toContain("super-secret-token");
+      expect(requests.map((request) => request.url)).toEqual(["/api/version", "/api/user/info"]);
+      expect(requests.every((request) => request.authorization === "Bearer super-secret-token")).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 
   it("generates a local-server proof block without leaking tokens", () => {
@@ -140,3 +191,16 @@ describe("private test-server workflow", () => {
     expect(args).toEqual(expect.arrayContaining(["compose", "-f", "ps"]));
   });
 });
+
+function execFileText(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: "utf8", env }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(`${error.message}\n${stderr}`));
+        return;
+      }
+
+      resolve(stdout);
+    });
+  });
+}
